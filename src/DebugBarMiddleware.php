@@ -26,8 +26,8 @@ final class DebugBarMiddleware implements MiddlewareInterface
 
     private const CLOSING_BODY = '</body>';
 
-    private const STATUS_NO_CONTENT = 204;
-
+    /** Success without a complete page: no content, reset content, partial content */
+    private const STATUS_WITHOUT_PAGE = [204, 205, 206];
     private const STATUS_SUCCESS_MIN = 200;
 
     private const STATUS_SUCCESS_MAX = 299;
@@ -82,7 +82,7 @@ final class DebugBarMiddleware implements MiddlewareInterface
 
     /**
      * The bar only goes into complete, uncompressed HTML pages that are not
-     * redirects, empty responses or AJAX calls.
+     * redirects, empty or partial responses, downloads or AJAX calls.
      */
     private function shouldInsert(ServerRequestInterface $request, ResponseInterface $response): bool
     {
@@ -91,9 +91,11 @@ final class DebugBarMiddleware implements MiddlewareInterface
             || $status >= self::STATUS_CLIENT_ERROR_MIN;
 
         return $isSuccessOrError
-            && $status !== self::STATUS_NO_CONTENT
+            && !in_array($status, self::STATUS_WITHOUT_PAGE, true)
             && stripos($response->getHeaderLine('Content-Type'), 'text/html') === 0
             && !$response->hasHeader('Content-Encoding')
+            && !$response->hasHeader('Content-Range')
+            && stripos(ltrim($response->getHeaderLine('Content-Disposition')), 'attachment') !== 0
             && strcasecmp($request->getHeaderLine('X-Requested-With'), 'XMLHttpRequest') !== 0
             && $response->getBody()->isSeekable()
             && $response->getBody()->isReadable();

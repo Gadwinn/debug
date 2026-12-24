@@ -18,6 +18,9 @@ use Psr\Http\Message\ServerRequestInterface;
  * by the renderer given to the constructor, which must return safe HTML; by
  * default gdump() of gadwinn/dump when it is installed, otherwise an escaped
  * print_r()/var_export() in a <pre> block.
+ *
+ * The dumps are kept until reset(), called by the DebugBarMiddleware: do not leave calls to
+ * dump() in the code of a long-running process where that middleware is not enabled.
  */
 final class DumpCollector implements CollectorInterface
 {
