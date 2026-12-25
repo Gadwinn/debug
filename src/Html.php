@@ -4,14 +4,15 @@ declare(strict_types=1);
 
 namespace G\Debug;
 
+use Throwable;
 use UnitEnum;
 
 /**
  * Pure helpers for collectors: escaping, value formatting and tables.
  *
  * Every method returning HTML escapes what it is given; values are turned
- * into short plain text first (objects by their class, never serialized),
- * and long values are truncated.
+ * into short plain text first (objects by their class, never serialized,
+ * exceptions with their message and origin), and long values are truncated.
  */
 final class Html
 {
@@ -167,6 +168,13 @@ final class Html
             is_string($value) => $depth === 0 ? $value : "'" . self::truncate($value) . "'",
             is_array($value) => self::describeArray($value, $depth),
             $value instanceof UnitEnum => get_debug_type($value) . '::' . $value->name,
+            $value instanceof Throwable => sprintf(
+                '%s: %s (%s:%d)',
+                get_debug_type($value),
+                $value->getMessage(),
+                $value->getFile(),
+                $value->getLine(),
+            ),
             is_object($value) => get_debug_type($value),
             default => get_debug_type($value),
         };

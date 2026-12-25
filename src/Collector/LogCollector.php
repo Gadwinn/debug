@@ -7,19 +7,21 @@ namespace G\Debug\Collector;
 use G\Debug\AlertingCollectorInterface;
 use G\Debug\Exception\InvalidLogLevelException;
 use G\Debug\Html;
+use G\Debug\Mask;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\LoggerTrait;
 use Psr\Log\LogLevel;
 use Stringable;
+use Throwable;
 
 /**
  * PSR-3 logger that records the messages of the current request.
  *
  * Use it as the logger of the application, decorating the real one: every
  * message is also forwarded, untouched, to the logger given to the
- * constructor.
+ * constructor. The copy kept for the panel is masked (see Mask).
  */
 final class LogCollector implements LoggerInterface, AlertingCollectorInterface
 {
@@ -52,8 +54,14 @@ final class LogCollector implements LoggerInterface, AlertingCollectorInterface
 
     private int|float $start;
 
-    public function __construct(private readonly ?LoggerInterface $inner = null)
+    private readonly Mask $mask;
+
+    /**
+     * @param list<string> $extraSensitiveFields Name fragments to mask in addition to those of Mask.
+     */
+    public function __construct(private readonly ?LoggerInterface $inner = null, array $extraSensitiveFields = [])
     {
+        $this->mask = new Mask($extraSensitiveFields);
         $this->start = hrtime(true);
     }
 
@@ -90,8 +98,8 @@ final class LogCollector implements LoggerInterface, AlertingCollectorInterface
 
         $this->records[] = [
             'level' => $level,
-            'message' => self::interpolate((string) $message, $context),
-            'context' => $context,
+            'message' => $this->interpolate((string) $message, $context),
+            'context' => $this->mask->values($context),
             'time' => (hrtime(true) - $this->start) / self::NANOSECONDS_PER_MILLISECOND,
         ];
 
@@ -145,23 +153,29 @@ final class LogCollector implements LoggerInterface, AlertingCollectorInterface
     }
 
     /**
-     * Replace the {placeholders} of the message with the context values (PSR-3 §1.2).
+     * Replace the {placeholders} of the message with the context values (PSR-3 §1.2), masked.
      *
      * @param array<mixed> $context
      */
-    private static function interpolate(string $message, array $context): string
+    private function interpolate(string $message, array $context): string
     {
+        $message = $this->mask->text($message);
         if (!str_contains($message, '{')) {
             return $message;
         }
-
         $replace = [];
-        foreach ($context as $key => $value) {
-            if (is_scalar($value) || $value === null || $value instanceof Stringable) {
-                $replace['{' . $key . '}'] = Html::stringify($value);
+        foreach ($this->mask->values($context) as $key => $value) {
+            if ($value instanceof Stringable) {
+                try {
+                    $value = $this->mask->text((string) $value);
+                } catch (Throwable) {
+                    // A log call never throws because of its context: the class is shown
+                }
+            } elseif (!is_scalar($value) && $value !== null) {
+                continue;
             }
+            $replace['{' . $key . '}'] = Html::stringify($value);
         }
-
         return strtr($message, $replace);
     }
 }

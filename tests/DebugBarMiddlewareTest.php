@@ -99,6 +99,8 @@ final class DebugBarMiddlewareTest extends TestCase
     {
         yield 'informational' => [101];
         yield 'no content' => [204];
+        yield 'reset content' => [205];
+        yield 'partial content' => [206];
         yield 'not modified' => [304];
         yield 'found' => [302];
         yield 'permanent redirect' => [308];
@@ -240,5 +242,16 @@ final class DebugBarMiddlewareTest extends TestCase
         self::assertStringNotContainsString('/first', (string) $second->getBody());
         self::assertNull($this->bar->getCapturedRequest());
         self::assertDoesNotMatchRegularExpression('/sql;dur/', $second->getHeaderLine('Server-Timing'));
+    }
+
+    public function testDownloadsAndPartialPagesAreUntouched(): void
+    {
+        foreach (['Content-Disposition' => 'Attachment; filename=a.html', 'Content-Range' => 'bytes 0-9/99'] as $name => $value) {
+            $response = $this->process(Response::html(headers: [$name => $value]));
+            self::assertStringNotContainsString('gdebug', (string) $response->getBody(), $name);
+        }
+
+        $response = $this->process(Response::html(headers: ['Content-Disposition' => 'inline']));
+        self::assertStringContainsString('gdebug', (string) $response->getBody());
     }
 }

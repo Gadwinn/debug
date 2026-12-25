@@ -7,7 +7,7 @@ A lightweight debug bar for PSR-15 applications: time and memory, request and re
 - No file written, no storage, no extra route, no external asset: CSS and JS are inlined in the fragment.
 - No global or static state: one instance can serve many requests (FrankenPHP worker mode, RoadRunner...).
 - Every response gets a standard `Server-Timing` header, visible in the browser's developer tools, even for JSON APIs.
-- Everything displayed is escaped, and sensitive values (authorization headers, cookies, passwords, tokens, keys) are masked.
+- Everything displayed is escaped, and sensitive values (authorization headers, cookies, passwords, tokens, keys...) are masked according to the name of their field. SQL bindings and dumps are shown as they are.
 
 ## Installation
 
@@ -45,7 +45,8 @@ $middlewares = [
 `DebugBarMiddleware` resets the bar, calls the rest of the stack, collects, adds `Server-Timing`, and inserts the bar just before the last `</body>` of the page. The bar is only inserted when all of these hold:
 
 - `Content-Type` is `text/html` and there is no `Content-Encoding`;
-- the status is 2xx (except 204), 4xx or 5xx: never 1xx, 204, 304 or a redirect;
+- the status is 2xx (except 204, 205 and 206), 4xx or 5xx: never 1xx, 304 or a redirect;
+- it is a complete page: no `Content-Range`, no `Content-Disposition: attachment`;
 - the request has no `X-Requested-With: XMLHttpRequest` header;
 - the body is seekable and contains `</body>` (case-insensitive).
 
@@ -102,14 +103,24 @@ All in `G\Debug\Collector`. A collector whose summary and panel are both empty d
 | Class | Shows | Notes |
 |---|---|---|
 | `TimeMemoryCollector` | duration, memory peak, PHP version, SAPI | summary `12.0 ms · 2.0 MB`; the memory peak is reset at the start of each request |
-| `RequestCollector(array $extraSensitiveFields = [])` | method, URI, headers, query, parsed body, cookies, attributes, status and response headers | masks (`***`) `Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`, every cookie value, and every field whose name contains `password`, `passwd`, `secret`, `token` or `key` (plus your own fragments) |
-| `RouteCollector(string $attribute = 'route')` | name, method, path, target, parameters of the matched route | reads the route object through `getOption('name')`, `getMethod()`, `getPath()`, `getTarget()`, `getParams()` when they exist (no dependency on a router) |
-| `LogCollector(?LoggerInterface $inner = null)` | PSR-3 messages: time, level, interpolated message, context | is a `LoggerInterface`; forwards every message, untouched, to `$inner`. Its tab is highlighted when a message is `error` or worse |
+| `RequestCollector(array $extraSensitiveFields = [])` | method, URI, headers, query, parsed body, cookies, attributes, status and response headers | masks (`***`) every cookie value and every sensitive field (see below) |
+| `RouteCollector(string $attribute = 'route', array $extraSensitiveFields = [])` | name, method, path, target, parameters of the matched route | reads the route object through `getOption('name')`, `getMethod()`, `getPath()`, `getTarget()`, `getParams()` when they exist (no dependency on a router) |
+| `LogCollector(?LoggerInterface $inner = null, array $extraSensitiveFields = [])` | PSR-3 messages: time, level, interpolated message, context | is a `LoggerInterface`; forwards every message, untouched, to `$inner`. Its tab is highlighted when a message is `error` or worse |
 | `EventCollector(EventDispatcherInterface $inner)` | PSR-14 events: class, count, cumulated duration | is an `EventDispatcherInterface` decorating `$inner`; `events` metric in `Server-Timing` |
 | `QueryCollector` | SQL queries: text, bindings, duration, total; flags identical queries run more than once and failed queries | is a `LoggerInterface` reading the query-log contract of `gadwinn/orm`; `sql` metric in `Server-Timing` |
 | `DumpCollector(?Closure $renderer = null)` | values passed to `$dumps->dump($a, $b)`, with the caller's file and line | uses `gdump()` of `gadwinn/dump` when installed, otherwise an escaped `print_r()`; no global function: inject the collector where you need it |
 
-Long values are truncated and objects are shown by their class, never serialized.
+Long values are truncated and objects are shown by their class (exceptions with their message), never serialized.
+
+### Masked values
+
+`RequestCollector`, `RouteCollector` and `LogCollector` replace with `***` the value of a header, parameter, body field, attribute or context entry:
+
+- whose name contains `password`, `passwd`, `passphrase`, `secret`, `token`, `key`, `authorization`, `credential`, `cookie`, `session`, `sessid`, `signature` or `jwt`, or one of your `$extraSensitiveFields`;
+- with one of these words in its name: `pass`, `pwd`, `mdp`, `auth`, `otp`, `pin`, `sid`, `sig` (`X-Auth`, `db_pwd`, but not `author`);
+- or named `code`.
+
+The same names are masked in the query string of the URLs found in the headers and messages (`Referer`, `Location`...) and in the messages of the exceptions, as well as `user:password@`. Sensitive parameters of the matched route (`/reset/{token}`) are also masked in the URI. A secret written in the middle of a text, or bound to an SQL query, cannot be recognised: it is shown.
 
 ## SQL panel
 
