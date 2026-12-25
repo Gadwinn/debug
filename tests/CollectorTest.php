@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace G\Debug\Tests;
 
+use DateTimeImmutable;
 use G\Debug\Collector\DumpCollector;
 use G\Debug\Collector\EventCollector;
 use G\Debug\Collector\LogCollector;
@@ -14,17 +15,19 @@ use G\Debug\Collector\TimeMemoryCollector;
 use G\Debug\CollectorInterface;
 use G\Debug\Exception\InvalidLogLevelException;
 use G\Debug\Html;
+use G\Debug\Mask;
 use G\Debug\Tests\Fixtures\Dispatcher;
 use G\Debug\Tests\Fixtures\MemoryLogger;
 use G\Debug\Tests\Fixtures\Response;
 use G\Debug\Tests\Fixtures\Route;
 use G\Debug\Tests\Fixtures\ServerRequest;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\InvalidArgumentException;
 use RuntimeException;
 use stdClass;
-
+use Stringable;
 #[CoversClass(TimeMemoryCollector::class)]
 #[CoversClass(RequestCollector::class)]
 #[CoversClass(RouteCollector::class)]
@@ -33,6 +36,7 @@ use stdClass;
 #[CoversClass(QueryCollector::class)]
 #[CoversClass(DumpCollector::class)]
 #[CoversClass(Html::class)]
+#[CoversClass(Mask::class)]
 final class CollectorTest extends TestCase
 {
     private const XSS = '<script>alert(1)</script>';
@@ -88,7 +92,7 @@ final class CollectorTest extends TestCase
         self::assertStringContainsString('http://example.test/login', $panel);
         self::assertStringContainsString('10.0.0.1', $panel);
         self::assertStringContainsString('text/html', $panel);
-        self::assertStringContainsString(RequestCollector::MASK, $panel);
+        self::assertStringContainsString(Mask::MASK, $panel);
     }
 
     public function testRequestEscapesEverything(): void
@@ -264,5 +268,169 @@ final class CollectorTest extends TestCase
         self::assertSame('2.0 MB', Html::bytes(2 * 1024 * 1024));
         self::assertSame('&lt;a href=&quot;x&quot;&gt;', Html::escape('<a href="x">'));
         self::assertSame('<p class="gd-muted">None</p>', Html::keyValueTable([]));
+    }
+
+    #[TestWith(['X-Auth'])]
+    #[TestWith(['X-Session-Id'])]
+    #[TestWith(['PHPSESSID'])]
+    #[TestWith(['pass'])]
+    #[TestWith(['db_pwd'])]
+    #[TestWith(['mdp'])]
+    #[TestWith(['userPass'])]
+    #[TestWith(['otp2'])]
+    #[TestWith(['code'])]
+    #[TestWith(['X-Hub-Signature-256'])]
+    public function testSensitiveNames(string $name): void
+    {
+        self::assertTrue((new Mask())->isSensitive($name));
+    }
+
+    #[TestWith(['author'])]
+    #[TestWith(['passenger'])]
+    #[TestWith(['postal_code'])]
+    #[TestWith(['spinner'])]
+    #[TestWith(['client_ip'])]
+    public function testOrdinaryNames(string $name): void
+    {
+        self::assertFalse((new Mask())->isSensitive($name));
+    }
+
+    public function testSecretsOfTheUrlsAreMasked(): void
+    {
+        $route = new Route('GET', '/reset/{token}', [new stdClass(), 'show'], ['token' => 's3cr3t+é', 'id' => '12']);
+        $encoded = rawurlencode('s3cr3t+é');
+        $request = (new ServerRequest('GET', "http://example.test/reset/$encoded", [
+            'Referer' => "http://ann:s3cr3t@example.test/reset/$encoded?page=2&user%5Bpassword%5D=s3cr3t",
+        ]))->withAttribute('route', $route)->withQueryParams(['next' => '/a?token=s3cr3t']);
+
+        $panels = '';
+        foreach ([new RequestCollector(), new RouteCollector()] as $collector) {
+            $collector->collect($request, new Response(302, ['Location' => '/cb#access_token=s3cr3t&x=1']));
+            $panels .= html_entity_decode($collector->getPanel());
+        }
+
+        self::assertStringNotContainsString('s3cr3t', $panels);
+        self::assertStringContainsString('http://example.test/reset/***', $panels);
+        self::assertStringContainsString('http://***@example.test/reset/***?page=2&user%5Bpassword%5D=***', $panels);
+        self::assertStringContainsString('/cb#access_token=***&x=1', $panels);
+        self::assertStringContainsString('12', $panels);
+    }
+
+    public function testLogPanelMasksTheContextButForwardsItUntouched(): void
+    {
+        $inner = new MemoryLogger();
+        $collector = new LogCollector($inner);
+        $context = ['password' => 's3cr3t', 'nested' => ['token' => 's3cr3t']];
+
+        $collector->info('Login with {password} on /a?token=s3cr3t', $context);
+
+        self::assertStringNotContainsString('s3cr3t', $collector->getPanel());
+        self::assertSame($context, $inner->records[0][2]);
+    }
+
+    public function testLogPanelShowsStringableAndExceptions(): void
+    {
+        $collector = new LogCollector();
+        $user = new class implements Stringable {
+            public function __toString(): string
+            {
+                return 'alice';
+            }
+        };
+        $broken = new class implements Stringable {
+            public function __toString(): string
+            {
+                throw new RuntimeException('no text');
+            }
+        };
+
+        $collector->error('{u} failed {b}', ['u' => $user, 'b' => $broken, 'exception' => new RuntimeException('disk full')]);
+
+        self::assertStringContainsString('alice failed Stringable@anonymous', $collector->getPanel());
+        self::assertStringContainsString('RuntimeException: disk full', $collector->getPanel());
+    }
+
+    public function testDifferentBindingsAreNotReportedAsIdentical(): void
+    {
+        $collector = new QueryCollector();
+        $long = str_repeat('a', Html::MAX_LENGTH + 1);
+        foreach ([new DateTimeImmutable('2026-01-01'), new DateTimeImmutable('2026-01-02'), $long . '1', $long . '2'] as $value) {
+            $collector->debug('SELECT ?', ['bindings' => [$value]]);
+        }
+        self::assertStringNotContainsString('Run ', $collector->getPanel());
+
+        $collector->debug('SELECT ?', ['bindings' => [new DateTimeImmutable('2026-01-01')]]);
+        self::assertStringContainsString('Run 2 times', $collector->getPanel());
+    }
+
+    public function testMaskingNeverWritesInTheGivenValues(): void
+    {
+        $password = 's3cr3t';
+        $row = ['token' => 'abc', 'password' => &$password];
+        $values = ['row' => &$row];
+        $row['self'] = &$values;
+
+        $masked = (new Mask())->values($values);
+
+        self::assertSame('s3cr3t', $password);
+        self::assertSame('abc', $row['token']);
+        self::assertStringNotContainsString('s3cr3t', print_r($masked, true));
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('urls')]
+    public function testNestedUrlsAreMasked(string $expected, string $url): void
+    {
+        self::assertSame($expected, (new Mask())->text($url));
+    }
+
+    /** @return array<string, array{string, string}> */
+    public static function urls(): array
+    {
+        return [
+            'raw' => ['/login?next=/reset?token=***', '/login?next=/reset?token=s3cr3t'],
+            'encoded' => ['/login?next=/reset?token=***&a=1', '/login?next=%2Freset%3Ftoken%3Ds3cr3t&a=1'],
+            'encoded twice' => ['/a?b=/c?d=/e?token=***', '/a?b=%2Fc%3Fd%3D%252Fe%253Ftoken%253Ds3cr3t'],
+            'nothing to hide' => ['/a?next=%2Fb%3Fpage%3D2&q=caf%C3%A9', '/a?next=%2Fb%3Fpage%3D2&q=caf%C3%A9'],
+            'at in the password' => ['https://***@example.com/a', 'https://user:p@ss@example.com/a'],
+            'question mark in the token' => ['/a?token=***', '/a?token=abc?def'],
+        ];
+    }
+
+    public function testRouteSecretIsMaskedInTheEncodedPath(): void
+    {
+        $route = new class {
+            /** @return array<string, string> */
+            public function getParams(): array
+            {
+                return ['token' => 'a b/c=:d'];
+            }
+        };
+        $other = new class {
+            /** @return list<string> */
+            public function getParams(string $required): array
+            {
+                return [$required];
+            }
+        };
+
+        self::assertSame('/reset/***', (new Mask())->text('/reset/a%20b/c=:d', ['a b/c=:d']));
+
+        $collector = new RequestCollector();
+        $request = new ServerRequest('GET', 'http://example.test/reset/a%20b/c=:d');
+        $collector->collect($request->withAttribute('route', $route)->withAttribute('other', $other), new Response());
+        self::assertStringContainsString('http://example.test/reset/***', $collector->getPanel());
+    }
+
+    public function testExceptionMessagesAreMasked(): void
+    {
+        $collector = new LogCollector();
+        $collector->error('Failed: {exception}', [
+            'exception' => new RuntimeException('GET https://api.test/?api_key=s3cr3t: 500'),
+        ]);
+        $record = $collector->getRecords()[0];
+
+        self::assertStringContainsString('RuntimeException: GET https://api.test/?api_key=***', $record['message']);
+        self::assertStringNotContainsString('#0', $record['message']);
+        self::assertStringNotContainsString('s3cr3t', $collector->getPanel());
     }
 }

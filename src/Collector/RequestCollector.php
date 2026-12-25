@@ -6,16 +6,18 @@ namespace G\Debug\Collector;
 
 use G\Debug\CollectorInterface;
 use G\Debug\Html;
+use G\Debug\Mask;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
+use ReflectionMethod;
 
 /**
  * Request and response: method, URI, headers, query, parsed body, cookies,
  * attributes, status.
  *
- * Sensitive values are masked: the headers of SENSITIVE_HEADERS, every cookie
- * value, and every field (header, query, body, attribute) whose name contains
- * one of the SENSITIVE_FIELDS fragments, case-insensitively.
+ * Sensitive values are masked (see Mask): every cookie value, the headers, query
+ * parameters, body fields and attributes with a sensitive name, and the sensitive
+ * parameters of the route and of the URLs found in the headers (Referer, Location).
  */
 final class RequestCollector implements CollectorInterface
 {
@@ -23,16 +25,7 @@ final class RequestCollector implements CollectorInterface
 
     public const LABEL = 'Request';
 
-    public const MASK = '***';
-
-    public const SENSITIVE_HEADERS = ['authorization', 'cookie', 'set-cookie', 'proxy-authorization'];
-
-    public const SENSITIVE_FIELDS = ['password', 'passwd', 'secret', 'token', 'key'];
-
-    /**
-     * @var list<string>
-     */
-    private readonly array $sensitiveFields;
+    private readonly Mask $mask;
 
     /**
      * @var array{
@@ -45,14 +38,11 @@ final class RequestCollector implements CollectorInterface
     private ?array $data = null;
 
     /**
-     * @param list<string> $extraSensitiveFields Name fragments to mask in addition to SENSITIVE_FIELDS.
+     * @param list<string> $extraSensitiveFields Name fragments to mask in addition to those of Mask.
      */
     public function __construct(array $extraSensitiveFields = [])
     {
-        $this->sensitiveFields = array_values(array_unique(array_map(
-            strtolower(...),
-            [...self::SENSITIVE_FIELDS, ...$extraSensitiveFields],
-        )));
+        $this->mask = new Mask($extraSensitiveFields);
     }
 
     public function getName(): string
@@ -74,18 +64,18 @@ final class RequestCollector implements CollectorInterface
     {
         $uri = $request->getUri()->withQuery('')->withFragment('')->withUserInfo('');
         $body = $request->getParsedBody();
-
+        $secrets = $this->routeSecrets($request);
         $this->data = [
             'method' => $request->getMethod(),
-            'uri' => (string) $uri,
+            'uri' => $this->mask->text((string) $uri, $secrets),
             'status' => $response->getStatusCode(),
             'reason' => $response->getReasonPhrase(),
-            'requestHeaders' => $this->maskHeaders($request->getHeaders()),
-            'query' => $this->mask($request->getQueryParams()),
-            'body' => is_array($body) ? $this->mask($body) : $body,
-            'cookies' => array_map(static fn (): string => self::MASK, $request->getCookieParams()),
-            'attributes' => $this->mask($request->getAttributes()),
-            'responseHeaders' => $this->maskHeaders($response->getHeaders()),
+            'requestHeaders' => $this->headers($request->getHeaders(), $secrets),
+            'query' => $this->mask->values($request->getQueryParams()),
+            'body' => is_array($body) ? $this->mask->values($body) : $body,
+            'cookies' => array_map(static fn (): string => Mask::MASK, $request->getCookieParams()),
+            'attributes' => $this->mask->values($request->getAttributes()),
+            'responseHeaders' => $this->headers($response->getHeaders(), $secrets),
         ];
     }
 
@@ -124,51 +114,55 @@ final class RequestCollector implements CollectorInterface
 
     /**
      * @param array<array-key, array<string>> $headers
+     * @param list<string> $secrets
      *
      * @return array<string, string>
      */
-    private function maskHeaders(array $headers): array
+    private function headers(array $headers, array $secrets): array
     {
         $masked = [];
         foreach ($headers as $name => $values) {
             $name = (string) $name;
-            $sensitive = in_array(strtolower($name), self::SENSITIVE_HEADERS, true) || $this->isSensitive($name);
-            $masked[$name] = $sensitive ? self::MASK : implode(', ', $values);
+            $masked[$name] = $this->mask->isSensitive($name)
+                ? Mask::MASK
+                : $this->mask->text(implode(', ', $values), $secrets);
         }
 
         return $masked;
     }
 
     /**
-     * Mask the sensitive keys, recursively.
+     * Sensitive parameters of the matched route ("/reset/{token}"): they are part of the URI.
      *
-     * @param array<array-key, mixed> $values
-     *
-     * @return array<array-key, mixed>
+     * @return list<string>
      */
-    private function mask(array $values): array
+    private function routeSecrets(ServerRequestInterface $request): array
     {
-        foreach ($values as $key => $value) {
-            if (is_string($key) && $this->isSensitive($key)) {
-                $values[$key] = self::MASK;
-            } elseif (is_array($value)) {
-                $values[$key] = $this->mask($value);
+        $secrets = [];
+        foreach ($request->getAttributes() as $attribute) {
+            $params = is_object($attribute) ? self::params($attribute) : null;
+            if (is_array($params)) {
+                $secrets = [...$secrets, ...$this->mask->sensitiveValues($params)];
             }
         }
 
-        return $values;
+        return $secrets;
     }
 
-    private function isSensitive(string $name): bool
+    /**
+     * Any attribute may have a method named getParams(): it is called only when it looks like
+     * the one of a route.
+     */
+    private static function params(object $attribute): mixed
     {
-        $name = strtolower($name);
-
-        foreach ($this->sensitiveFields as $fragment) {
-            if ($fragment !== '' && str_contains($name, $fragment)) {
-                return true;
-            }
+        if (!method_exists($attribute, 'getParams')) {
+            return null;
         }
 
-        return false;
+        $method = new ReflectionMethod($attribute, 'getParams');
+
+        return $method->isPublic() && $method->getNumberOfRequiredParameters() === 0
+            ? $method->invoke($attribute)
+            : null;
     }
 }

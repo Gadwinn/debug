@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace G\Debug\Collector;
 
+use DateTimeInterface;
 use G\Debug\AlertingCollectorInterface;
 use G\Debug\Html;
 use G\Debug\TimingCollectorInterface;
@@ -21,6 +22,7 @@ use Throwable;
  * any query logger following the same contract: message = SQL, context keys
  * 'bindings' (array), 'duration' (milliseconds) and 'exception' (on failure).
  * Identical queries (same SQL and bindings) run more than once are flagged.
+ * The bindings are shown as they are, passwords included.
  */
 final class QueryCollector implements LoggerInterface, TimingCollectorInterface, AlertingCollectorInterface
 {
@@ -147,6 +149,28 @@ final class QueryCollector implements LoggerInterface, TimingCollectorInterface,
      */
     private static function key(array $query): string
     {
-        return $query['sql'] . "\0" . Html::stringify($query['bindings']);
+        return hash('xxh128', $query['sql'] . "\0" . self::identity($query['bindings']));
+    }
+
+    /**
+     * Text that differs for two different values, unlike the shortened one shown in the panel.
+     */
+    private static function identity(mixed $value): string
+    {
+        if (is_array($value)) {
+            $parts = [];
+            foreach ($value as $key => $item) {
+                $parts[] = var_export($key, true) . '=>' . self::identity($item);
+            }
+
+            return '[' . implode(',', $parts) . ']';
+        }
+
+        return match (true) {
+            $value instanceof DateTimeInterface => $value::class . $value->format('Y-m-d H:i:s.u e'),
+            is_object($value) => 'object#' . spl_object_id($value),
+            is_resource($value) => 'resource#' . get_resource_id($value),
+            default => var_export($value, true),
+        };
     }
 }

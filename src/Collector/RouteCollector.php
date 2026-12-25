@@ -6,6 +6,7 @@ namespace G\Debug\Collector;
 
 use G\Debug\CollectorInterface;
 use G\Debug\Html;
+use G\Debug\Mask;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 
@@ -16,7 +17,7 @@ use Psr\Http\Message\ServerRequestInterface;
  * getPath, getTarget, getParams, getOption('name')), so any router whose
  * route offers them works, gadwinn/router included, without depending on it.
  * Add CaptureRequestMiddleware after the router, otherwise the attribute is
- * not visible.
+ * not visible. Sensitive parameters are masked (see Mask).
  */
 final class RouteCollector implements CollectorInterface
 {
@@ -31,8 +32,14 @@ final class RouteCollector implements CollectorInterface
      */
     private ?array $route = null;
 
-    public function __construct(private readonly string $attribute = 'route')
+    private readonly Mask $mask;
+
+    /**
+     * @param list<string> $extraSensitiveFields Name fragments to mask in addition to those of Mask.
+     */
+    public function __construct(private readonly string $attribute = 'route', array $extraSensitiveFields = [])
     {
+        $this->mask = new Mask($extraSensitiveFields);
     }
 
     public function getName(): string
@@ -60,12 +67,14 @@ final class RouteCollector implements CollectorInterface
             return;
         }
 
+        $params = method_exists($route, 'getParams') ? $route->getParams() : null;
+
         $this->route = [
             'Name' => method_exists($route, 'getOption') ? $route->getOption('name') : null,
             'Method' => method_exists($route, 'getMethod') ? $route->getMethod() : null,
             'Path' => method_exists($route, 'getPath') ? $route->getPath() : null,
             'Target' => method_exists($route, 'getTarget') ? self::target($route->getTarget()) : null,
-            'Parameters' => method_exists($route, 'getParams') ? $route->getParams() : null,
+            'Parameters' => is_array($params) ? $this->mask->values($params) : $params,
             'Class' => get_debug_type($route),
         ];
     }
